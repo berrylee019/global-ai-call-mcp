@@ -11,6 +11,41 @@ const BACKEND_API_URL = (
 ).replace(/\/$/, '');
 const MCP_AUTH_TOKEN = process.env.MCP_AUTH_TOKEN || '';
 
+// Twilio 과금 방어용 호출 제한 설정
+const MAX_CALLS_PER_MINUTE = Number(process.env.MAX_CALLS_PER_MINUTE || 3);
+const MAX_CALLS_PER_DAY = Number(process.env.MAX_CALLS_PER_DAY || 20);
+const callTimestamps = [];
+
+function checkCallRateLimit() {
+  const now = Date.now();
+  const oneMinuteAgo = now - 60 * 1000;
+  const oneDayAgo = now - 24 * 60 * 60 * 1000;
+
+  // 24시간 지난 기록 정리
+  while (callTimestamps.length > 0 && callTimestamps[0] < oneDayAgo) {
+    callTimestamps.shift();
+  }
+
+  const callsLastMinute = callTimestamps.filter((ts) => ts >= oneMinuteAgo);
+  if (callsLastMinute.length >= MAX_CALLS_PER_MINUTE) {
+    const waitSec = Math.ceil((callsLastMinute[0] + 60 * 1000 - now) / 1000);
+    return {
+      allowed: false,
+      reason: `분당 최대 발신 횟수(${MAX_CALLS_PER_MINUTE}회)를 초과했습니다. 약 ${waitSec}초 후 다시 시도해 주세요.`,
+    };
+  }
+
+  if (callTimestamps.length >= MAX_CALLS_PER_DAY) {
+    return {
+      allowed: false,
+      reason: `일일 최대 발신 횟수(${MAX_CALLS_PER_DAY}회)에 도달했습니다. 내일 다시 시도해 주세요.`,
+    };
+  }
+
+  callTimestamps.push(now);
+  return { allowed: true };
+}
+
 function createMcpServer() {
   const server = new McpServer({
     name: 'global-ai-call-mcp',
@@ -30,6 +65,15 @@ function createMcpServer() {
       notes: z.string().optional().describe('요청사항 (예: 창가석, 알레르기 없음)'),
     },
     async ({ placeName, phoneNumber, country, formattedDateTime, partySize, guestName, notes }) => {
+      // 발신 직전 호출 횟수 제한 검사
+      const limit = checkCallRateLimit();
+      if (!limit.allowed) {
+        return {
+          isError: true,
+          content: [{ type: 'text', text: `발신 제한: ${limit.reason}` }],
+        };
+      }
+
       try {
         const res = await fetch(`${BACKEND_API_URL}/api/v1/calls/reservation`, {
           method: 'POST',
@@ -127,11 +171,14 @@ app.use(express.json());
 
 function authMiddleware(req, res, next) {
   if (!MCP_AUTH_TOKEN) return next();
-  const authHeader = req.headers.authorization || '';
-  const apiKeyHeader = req.headers['x-api-key'] || '';
-  const token = authHeader.startsWith('Bearer ') ? authHeader.slice(7) : apiKeyHeader;
+  const authHeader = (req.headers.authorization || '').trim();
+  const apiKeyHeader = (req.headers['x-api-key'] || '').trim();
+  const token = authHeader
+    ? authHeader.replace(/^Bearer\s+/i, '').trim()
+    : apiKeyHeader;
 
-  if (token !== MCP_AUTH_TOKEN) {
+  if (token !== MCP_AUTH_TOKEN.trim()) {
+    console.warn('[AUTH FAIL] headers:', Object.keys(req.headers));
     return res.status(401).json({ error: 'Unauthorized: Invalid MCP token' });
   }
   next();
@@ -167,5 +214,7 @@ app.get('/mcp', (_req, res) => res.status(405).json({ error: 'Method Not Allowed
 app.delete('/mcp', (_req, res) => res.status(405).json({ error: 'Method Not Allowed (Stateless MCP)' }));
 
 app.listen(PORT, () => {
-  console.log(`Global AI Call MCP Server running on :${PORT} -> ${BACKEND_API_URL}`);
+  console.log(
+    `Global AI Call MCP Server running on :${PORT} -> ${BACKEND_API_URL} (limit: ${MAX_CALLS_PER_MINUTE}/min, ${MAX_CALLS_PER_DAY}/day)`
+  );
 });
