@@ -47,26 +47,34 @@ function checkCallRateLimit() {
   return { allowed: true };
 }
 
-async function sendResendEmail({ to, placeName, formattedDateTime, partySize, guestName, status, result }) {
+function extractCallResult(data) {
+  const status = (data?.status || 'UNKNOWN').toUpperCase();
+  const outcome = data?.outcome || data?.result?.outcome || '';
+  const voucher = data?.voucher || data?.result || {};
+  return { status, outcome, voucher };
+}
+
+async function sendResendEmail({ to, placeName, formattedDateTime, partySize, guestName, status, outcome, voucher }) {
   if (!to || !RESEND_API_KEY) return;
 
-  const outcome = result?.outcome || status || '확인 필요';
-  const isConfirmed = outcome === 'CONFIRMED';
-  const confirmedTime = result?.confirmedDateTime || formattedDateTime;
+  const finalOutcome = outcome || status || '확인 필요';
+  const isConfirmed = finalOutcome === 'CONFIRMED';
+  const confirmedTime = voucher?.confirmedDateTime || formattedDateTime;
 
   const subject = isConfirmed
     ? `[예약 확정] ${placeName} (${confirmedTime})`
-    : `[예약 결과 안내] ${placeName} (${outcome})`;
+    : `[예약 결과 안내] ${placeName} (${finalOutcome})`;
 
   const text = [
     subject,
     '',
-    `- 매장: ${placeName}`,
-    `- 예약자: ${guestName} (${partySize}명)`,
-    `- 일시: ${confirmedTime}`,
-    `- 최종 결과: ${outcome}`,
-    `- 매장 안내(한국어): ${result?.staffNotesKo || '없음'}`,
-    `- 현장 제시용 현지어 문구: ${result?.staffMessageLocal || '없음'}`,
+    `- 예약 번호: ${voucher?.confirmationCode || '없음'}`,
+    `- 매장: ${voucher?.placeName || placeName}`,
+    `- 예약자: ${voucher?.guestNameKo || guestName} (${voucher?.partySize || partySize}명)`,
+    `- 확정 일시: ${confirmedTime}`,
+    `- 최종 결과: ${finalOutcome}`,
+    `- 매장 안내(한국어): ${voucher?.staffNotesKo || '없음'}`,
+    `- 현장 제시용 현지어 문구: ${voucher?.staffMessageLocal || '없음'}`,
   ].join('\n');
 
   try {
@@ -87,14 +95,13 @@ async function sendResendEmail({ to, placeName, formattedDateTime, partySize, gu
     if (!res.ok) {
       console.error('[EMAIL ERROR]', res.status, await res.text());
     } else {
-      console.log(`[EMAIL SENT] ${to} (${placeName} / ${outcome})`);
+      console.log(`[EMAIL SENT] ${to} (${placeName} / ${finalOutcome})`);
     }
   } catch (err) {
     console.error('[EMAIL FAIL]', err.message);
   }
 }
 
-// 통화 완료 여부를 15초 간격으로 최대 5분(20회) 확인 후 이메일 발송
 function watchCallAndSendEmail({ callId, to, placeName, formattedDateTime, partySize, guestName }) {
   if (!callId || !to || !RESEND_API_KEY) return;
 
@@ -109,10 +116,9 @@ function watchCallAndSendEmail({ callId, to, placeName, formattedDateTime, party
       if (!res.ok) return;
 
       const data = await res.json();
-      const status = (data.status || '').toUpperCase();
-      const result = data.result || {};
+      const { status, outcome, voucher } = extractCallResult(data);
 
-      if (result.outcome || terminalStatuses.has(status)) {
+      if (outcome || terminalStatuses.has(status)) {
         clearInterval(timer);
         await sendResendEmail({
           to,
@@ -121,7 +127,8 @@ function watchCallAndSendEmail({ callId, to, placeName, formattedDateTime, party
           partySize,
           guestName,
           status,
-          result,
+          outcome,
+          voucher,
         });
       }
     } catch (err) {
@@ -181,8 +188,10 @@ function createMcpServer() {
           };
         }
 
-        console.log("[BACKEND RAW]", JSON.stringify(data));
-        const callId = data.jobId || data.data?.jobId || data.callId || data.call_id || data.callSid || data.sid || data.sessionId || data.reservationId || data.id || data.data?.callId || data.data?.callSid || data.data?.sid || data.data?.id || null;
+        console.log('[BACKEND RAW]', JSON.stringify(data));
+        const callId =
+          data.jobId || data.data?.jobId || data.callId || data.call_id || data.callSid || data.id || null;
+
         if (callId) {
           lastCallId = callId;
           console.log('[CALL STARTED] saved lastCallId:', lastCallId);
@@ -228,7 +237,7 @@ function createMcpServer() {
 
   server.tool(
     'get_reservation_status',
-    'AI 전화 예약의 현재 통화 상태 및 최종 확정 결과(현지어 바우처 문구 포함)를 조회합니다. callId를 생략하면 가장 최근에 발신한 예약 건을 자동으로 조회합니다.',
+    'AI 전화 예약의 현재 통화 상태 및 최종 확정 결과(예약 번호, 현지어 바우처 문구 포함)를 조회합니다. callId를 생략하면 가장 최근에 발신한 예약 건을 자동으로 조회합니다.',
     {
       callId: z.string().optional().describe('조회할 callId (생략 시 가장 최근에 요청한 예약 전화를 자동 조회)'),
     },
@@ -252,16 +261,16 @@ function createMcpServer() {
           };
         }
 
-        const status = data.status || 'UNKNOWN';
-        const result = data.result || {};
+        const { status, outcome, voucher } = extractCallResult(data);
 
         let summary = `조회된 Call ID: ${targetCallId}\n현재 통화 상태: ${status}\n`;
-        if (result.outcome) {
+        if (outcome || voucher.confirmationCode) {
           summary += [
-            `- 최종 결과: ${result.outcome}`,
-            `- 확정 일시: ${result.confirmedDateTime || '정보 없음'}`,
-            `- 매장 안내(한국어): ${result.staffNotesKo || '없음'}`,
-            `- 현장 제시용 현지어 문구: ${result.staffMessageLocal || '없음'}`,
+            `- 최종 결과: ${outcome || status}`,
+            `- 예약 번호: ${voucher.confirmationCode || '없음'}`,
+            `- 확정 일시: ${voucher.confirmedDateTime || '정보 없음'}`,
+            `- 매장 안내(한국어): ${voucher.staffNotesKo || '없음'}`,
+            `- 현장 제시용 현지어 문구: ${voucher.staffMessageLocal || '없음'}`,
           ].join('\n');
         } else {
           summary += `아직 통화가 진행 중이거나 결과가 집계되지 않았습니다. 20~30초 후 다시 조회해 주세요.`;
